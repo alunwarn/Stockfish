@@ -25,7 +25,6 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
-#include <cstdlib>
 #include <initializer_list>
 #include <iostream>
 #include <memory>
@@ -407,6 +406,7 @@ void Search::Worker::start_searching() {
 // depth until the allocated thinking time has been consumed, the user stops
 // the search, or the maximum search depth is reached.
 bool Search::Worker::iterative_deepening() {
+    boundAge = u8((boundAge + 1) & 63);
 
     SearchManager* mainThread = (is_mainthread() ? main_manager() : nullptr);
 
@@ -803,6 +803,13 @@ void Search::Worker::undo_null_move(Position& pos) { pos.undo_null_move(); }
 
 // Reset histories, usually before a new game
 void Search::Worker::clear() {
+    if (threads.size() < 4)
+        bounds.reset();
+    else if (!bounds)
+        bounds = std::make_unique<LocalTable>();
+    else
+        std::fill_n(bounds->buckets, LocalTable::Buckets, LocalBucket{});
+    boundAge = 0;
     mainHistory.fill(-5);
     captureHistory.fill(-731);
 
@@ -1039,6 +1046,46 @@ Value Search::Worker::search(
             // (*Scaler) This is very close to secondary aging, a known antiscaler. The depth
             // and window conditions seem to be key to decent scaling.
             ttWriter.penalize(1);
+        }
+    }
+
+    // Secondary bound only. Preserve the main table's ordering and evaluation.
+    if (!PvNode && bounds && !excludedMove && pos.rule50_count() < 96)
+    {
+        const usize bIdx = posKey & (LocalTable::Buckets - 1);
+        const u32   k32  = u32(posKey >> 32);
+        const auto& bk   = bounds->buckets[bIdx];
+        const int   way  = (bk.e[0].key == k32 && bk.e[0].flags) ? 0
+                         : (bk.e[1].key == k32 && bk.e[1].flags) ? 1
+                                                                 : -1;
+        if (way >= 0 && bk.e[way].depth >= depth)
+        {
+            const auto& localData = bk.e[way];
+            Value       lv        = value_from_tt(localData.score, ss->ply, pos.rule50_count());
+            if (is_valid(lv) && (localData.depth > depth || lv <= beta)
+                && (localData.flags & (lv >= beta ? BOUND_LOWER : BOUND_UPPER))
+                && (cutNode == (lv >= beta) || depth > 4))
+            {
+                bool accept = true;
+                if (depth >= 7 && !is_decisive(lv))
+                {
+                    if (const Move lm = bounds->moves[bIdx][way])
+                    {
+                        if (!pos.legal(lm))
+                            accept = false;
+                        else
+                        {
+                            pos.do_move(lm);
+                            auto child = std::get<1>(tt.probe(pos.key()));
+                            pos.undo_move(lm);
+                            accept =
+                              !is_valid(child.value) || ((lv >= beta) == (-child.value >= beta));
+                        }
+                    }
+                }
+                if (accept)
+                    return lv;
+            }
         }
     }
 
@@ -1709,12 +1756,45 @@ moves_loop:  // When in check, search starts here
     // Step 24. Write gathered information in transposition table. Note that the
     // static evaluation is saved as it was before correction history.
     if (!excludedMove && !(rootNode && pvIdx))
-        ttWriter.write(posKey, value_to_tt(bestValue, ss->ply), ss->ttPv,
-                       bestValue >= beta    ? BOUND_LOWER
-                       : PvNode && bestMove ? BOUND_EXACT
-                                            : BOUND_UPPER,
-                       moveCount != 0 ? depth : std::min(MAX_PLY - 1, depth + 6), bestMove,
+    {
+        const Bound kind = bestValue >= beta ? BOUND_LOWER
+                         : PvNode && bestMove ? BOUND_EXACT : BOUND_UPPER;
+        const Depth storedDepth = moveCount ? depth : std::min(MAX_PLY - 1, depth + 6);
+        const Value score = value_to_tt(bestValue, ss->ply);
+        ttWriter.write(posKey, score, ss->ttPv, kind, storedDepth, bestMove,
                        unadjustedStaticEval, tt.generation());
+
+        if (bounds && storedDepth > 0)
+        {
+            const usize bIdx = posKey & (LocalTable::Buckets - 1);
+            const u32   k32  = u32(posKey >> 32);
+            auto&       bk   = bounds->buckets[bIdx];
+            int         way;
+            if (bk.e[0].flags && bk.e[0].key == k32)
+                way = 0;
+            else if (bk.e[1].flags && bk.e[1].key == k32)
+                way = 1;
+            else if (!bk.e[0].flags)
+                way = 0;
+            else if (!bk.e[1].flags)
+                way = 1;
+            else
+            {
+                const int v0 = int(bk.e[0].depth) - 8 * int((boundAge - (bk.e[0].flags >> 2)) & 63);
+                const int v1 = int(bk.e[1].depth) - 8 * int((boundAge - (bk.e[1].flags >> 2)) & 63);
+                way          = v1 < v0 ? 1 : 0;
+            }
+            auto& slot = bk.e[way];
+            if (!slot.flags || (slot.flags >> 2) != boundAge || storedDepth + 3 >= slot.depth
+                || kind == BOUND_EXACT)
+            {
+                if (storedDepth >= 7)
+                    bounds->moves[bIdx][way] = bestMove;
+                slot = {k32, i16(score), u8(std::min(storedDepth, 255)),
+                        u8((boundAge << 2) | kind)};
+            }
+        }
+    }
 
     // Adjust correction history if the best move is not a capture and
     // the error direction matches whether we are above/below bounds.
@@ -1794,6 +1874,23 @@ Value Search::Worker::qsearch(Position& pos, Stack* ss, Value alpha, Value beta)
     if (!PvNode && ttData.depth >= DEPTH_QS && is_valid(ttData.value)
         && (ttData.bound & (ttData.value >= beta ? BOUND_LOWER : BOUND_UPPER)))
         return ttData.value;
+
+    if (!PvNode && bounds && pos.rule50_count() < 96)
+    {
+        const usize bIdx = posKey & (LocalTable::Buckets - 1);
+        const u32   k32  = u32(posKey >> 32);
+        const auto& bk   = bounds->buckets[bIdx];
+        const int   way  = (bk.e[0].key == k32 && bk.e[0].flags) ? 0
+                         : (bk.e[1].key == k32 && bk.e[1].flags) ? 1
+                                                                 : -1;
+        if (way >= 0)
+        {
+            const auto& localData = bk.e[way];
+            Value       lv        = value_from_tt(localData.score, ss->ply, pos.rule50_count());
+            if (is_valid(lv) && (localData.flags & (lv >= beta ? BOUND_LOWER : BOUND_UPPER)))
+                return lv;
+        }
+    }
 
     // Step 4. Static evaluation of the position
     Value unadjustedStaticEval = VALUE_NONE;

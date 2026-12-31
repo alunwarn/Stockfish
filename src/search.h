@@ -375,6 +375,26 @@ class Worker {
     TranspositionTable&                                      tt;
     const LazyNumaReplicatedSystemWide<Eval::NNUE::Network>& network;
 
+    // Two-way eight-byte entries, plus a move array accessed only for deep bounds.
+    struct LocalBound {
+        u32 key;
+        i16 score;
+        u8  depth;
+        u8  flags;
+    };
+    static_assert(sizeof(LocalBound) == 8);
+    struct alignas(16) LocalBucket {
+        LocalBound e[2];
+    };
+    static_assert(sizeof(LocalBucket) == 16);
+    struct LocalTable {
+        static constexpr usize Buckets = 16384;
+        LocalBucket            buckets[Buckets];
+        Move                   moves[Buckets][2];
+    };
+    std::unique_ptr<LocalTable> bounds;
+    u8                          boundAge = 0;
+
     // Used by NNUE
     Eval::NNUE::AccumulatorStack  accumulatorStack;
     Eval::NNUE::AccumulatorCaches refreshTable;
